@@ -5,6 +5,15 @@ An audio tagger based on Discogs metadata.
 
 [![PyPI Version](https://img.shields.io/pypi/v/discogs-tag.svg)](https://pypi.org/project/discogs-tag/)
 
+# Authentication
+The Discogs API requires authentication. Create a personal access token at
+https://www.discogs.com/settings/developers and set it in the `DISCOGS_API_KEY`
+environment variable:
+
+```shell
+export DISCOGS_API_KEY=your-personal-access-token
+```
+
 # Usage
 ```shell
 NAME

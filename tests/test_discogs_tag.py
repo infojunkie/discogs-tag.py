@@ -11,6 +11,7 @@ from discogs_tag.cli import (
 )
 import pytest
 import json
+import urllib.error
 
 def test_list_files():
   files = list_files('tests/glob')
@@ -404,8 +405,43 @@ def test_rename_file():
     'date': ['2024']
   }, '%z - (%y) %b/', parse_options({ 'dry': True })) == '/dest/path/to/test.flac'
 
-def test_get_release():
+def test_get_release_file():
   assert json.load(get_release('file:tests/16215626.json'))['id'] == 16215626
-  assert json.load(get_release('16215626'))['id'] == 16215626
-  assert json.load(get_release('https://api.discogs.com/releases/16215626'))['id'] == 16215626
-  assert json.load(get_release('https://www.discogs.com/release/16215626-Pink-Floyd-Wish-You-Were-Here'))['id'] == 16215626
+
+def test_get_release(mocker, monkeypatch):
+  monkeypatch.setenv('DISCOGS_API_KEY', 'test-token')
+  urlopen = mocker.patch('urllib.request.urlopen')
+  get_release('https://www.discogs.com/release/16215626-Pink-Floyd-Wish-You-Were-Here')
+  request = urlopen.call_args.args[0]
+  assert request.full_url == 'https://api.discogs.com/releases/16215626'
+  assert request.headers.get('Authorization') == 'Discogs token=test-token'
+
+  get_release(16215626)
+  assert urlopen.call_args.args[0].full_url == 'https://api.discogs.com/releases/16215626'
+
+  get_release('https://api.discogs.com/releases/16215626')
+  assert urlopen.call_args.args[0].full_url == 'https://api.discogs.com/releases/16215626'
+
+def test_get_release_without_api_key(mocker, monkeypatch):
+  monkeypatch.delenv('DISCOGS_API_KEY', raising=False)
+  urlopen = mocker.patch('urllib.request.urlopen')
+  get_release('https://api.discogs.com/releases/16215626')
+  assert urlopen.call_args.args[0].headers.get('Authorization') is None
+
+def test_get_release_authentication_error(mocker, monkeypatch):
+  monkeypatch.delenv('DISCOGS_API_KEY', raising=False)
+  mocker.patch('urllib.request.urlopen', side_effect=urllib.error.HTTPError('url', 401, 'Unauthorized', {}, None))
+  with pytest.raises(Exception, match='requires authentication.*DISCOGS_API_KEY'):
+    get_release('16215626')
+
+def test_get_release_rejected_api_key(mocker, monkeypatch):
+  monkeypatch.setenv('DISCOGS_API_KEY', 'bad-token')
+  mocker.patch('urllib.request.urlopen', side_effect=urllib.error.HTTPError('url', 401, 'Unauthorized', {}, None))
+  with pytest.raises(Exception, match='rejected DISCOGS_API_KEY'):
+    get_release('16215626')
+
+def test_get_release_not_found(mocker):
+  mocker.patch('urllib.request.urlopen', side_effect=urllib.error.HTTPError('url', 404, 'Not Found', {}, None))
+  with pytest.raises(urllib.error.HTTPError) as error:
+    get_release('999999999')
+  assert error.value.code == 404

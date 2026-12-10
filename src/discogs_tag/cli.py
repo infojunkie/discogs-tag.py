@@ -1,5 +1,6 @@
 import fire
 import mutagen
+import urllib.error
 import urllib.request
 import json
 import os
@@ -184,15 +185,32 @@ def get_release(release):
   headers = {
     'User-Agent': f'{__NAME__} {__VERSION__}'
   }
-  match = re.match(r"https://www\.discogs\.com/release/(\d*)", str(release))
+  api_key = os.environ.get('DISCOGS_API_KEY', '').strip()
+  if api_key:
+    headers['Authorization'] = f'Discogs token={api_key}'
+  release = str(release)
+  match = re.match(r"https://www\.discogs\.com/release/(\d+)", release)
   if match:
     release = f'https://api.discogs.com/releases/{match.group(1)}'
+  elif release.isdigit():
+    release = f'https://api.discogs.com/releases/{release}'
   try:
     request = urllib.request.Request(release, headers=headers)
     return urllib.request.urlopen(request)
-  except Exception:
-    request = urllib.request.Request(f'https://api.discogs.com/releases/{release}', headers=headers)
-    return urllib.request.urlopen(request)
+  except urllib.error.HTTPError as e:
+    if e.code == 401:
+      if api_key:
+        raise Exception(
+          'Discogs API rejected DISCOGS_API_KEY (HTTP 401). '
+          'Check that it is a valid personal access token from '
+          'https://www.discogs.com/settings/developers.'
+        ) from e
+      raise Exception(
+        'Discogs API requires authentication (HTTP 401). '
+        'Set DISCOGS_API_KEY to a personal access token from '
+        'https://www.discogs.com/settings/developers.'
+      ) from e
+    raise
 
 def read_metadata(audios, options):
   """ Read metadata from audio files and return data structure that mimics Discogs release. """
