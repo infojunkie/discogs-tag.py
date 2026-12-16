@@ -13,6 +13,13 @@ from functools import reduce
 from contextlib import suppress
 from pathvalidate import sanitize_filename
 from discogs_tag import __NAME__, __VERSION__
+from discogs_tag.config import (
+  DEFAULTS as CONFIG_DEFAULTS,
+  config_path as resolve_config_path,
+  format_config,
+  load_config,
+  render_config_template,
+)
 
 SKIP_KEYS = [
   'artist',
@@ -20,21 +27,14 @@ SKIP_KEYS = [
   'title',
   'position',
   'date',
-  'subtracks',
   'album',
   'genre',
   'albumartist'
 ]
 
-COMPOSER_TAGS = r"(written|composed)[- ]by"
+SUBTRACKS_VALUES = ['split', 'joined']
 
-VARIOUS_ARTISTS = 'Various Artists'
-
-AUDIO_EXTENSIONS = ['flac', 'mp3']
-
-TITLE_SEPARATOR = ' / '
-
-NON_TITLE_SEPARATOR = ', '
+SUBTRACK_DETECTION_VALUES = ['sub_tracks', 'dots']
 
 def version():
   """ Return version information. """
@@ -56,13 +56,34 @@ def release(release):
   data = json.load(response)
   print(json.dumps(data, indent=4))
 
+def config_path():
+  """ Print the path of the config file in use. """
+  print(resolve_config_path())
+
+def config_show():
+  """ Print the effective configuration (built-in defaults merged with the config file). """
+  print(format_config(load_config()), end='')
+
+def config_init(force=False):
+  """ Create a config file containing the default settings.
+
+  Fails if the file already exists, unless FORCE is True.
+  """
+  path = resolve_config_path()
+  if path.exists() and not force:
+    raise Exception(f'Config file already exists: {path}. Use --force to overwrite.')
+  path.parent.mkdir(parents=True, exist_ok=True)
+  path.write_text(render_config_template(), encoding='utf-8')
+  print(f'Wrote {path}')
+
 def tag(
   release,
   dir='./',
   dry=False,
   skip=None,
   only=None,
-  dots_as_subtracks=True
+  subtracks='split',
+  subtrack_detection='sub_tracks'
 ):
   """ Tag the audio files with the given Discogs release.
 
@@ -72,17 +93,22 @@ def tag(
       - A local file URI pointing to a release JSON file
 
   The SKIP and ONLY flags can take one or more of the following values, comma-separated:
-      artist, composer, title, position, date, subtracks, album, genre, albumartist
+      artist, composer, title, position, date, album, genre, albumartist
 
-      If subtracks are skipped, subtrack titles get appended to their parent track.
+  The SUBTRACKS flag controls how subtracks are handled:
+      split (default): Each subtrack is a separate track.
+      joined: Subtrack titles are appended to their parent track.
 
-  The flag DOTS_AS_SUBTRACKS considers track numbers such as "9.1", "9.2", etc to be subtracks.
+  The SUBTRACK_DETECTION flag controls how subtracks are detected:
+      sub_tracks (default): Detect subtracks only from the Discogs sub_tracks structure.
+      dots: Detect subtracks only from track numbers such as "9.1", "9.2", etc.
 
   """
   options = parse_options(locals())
+  options.update(load_config())
   response = get_release(release)
   data = json.load(response)
-  files = list_files(dir)
+  files = list_files(dir, options['audio_extensions'])
   apply_metadata(data, files, options)
 
 def copy(
@@ -95,26 +121,25 @@ def copy(
   """ Copy the audio tags from source to destination folders.
 
   The SKIP and ONLY flags can take one or more of the following values, comma-separated:
-      artist, composer, title, position, date, subtracks, album, genre, albumartist
-
-      If subtracks are skipped, subtrack titles get appended to their parent track.
+      artist, composer, title, position, date, album, genre, albumartist
 
   """
   options = parse_options(locals())
-  src_files = list_files(src)
+  options.update(load_config())
+  src_files = list_files(src, options['audio_extensions'])
   if not src_files:
     raise Exception(f'No source files found at {src}. Aborting.')
 
   audios = [mutagen.File(file, easy=True) for file in src_files]
   data = read_metadata(audios, options)
-  dst_files = list_files(dir)
+  dst_files = list_files(dir, options['audio_extensions'])
   if options['dry']:
     pprint(data, width=1000)
   else:
     apply_metadata(data, dst_files, options)
 
 def rename(
-  format,
+  format=None,
   dir='./',
   dry=False,
 ):
@@ -133,12 +158,18 @@ def rename(
       /  Directory separator: Specifies subdirectories to be created starting from the given directory.
          Non-audio files will be moved to their existing subdirectories within the destination root which is assumed to be unique.
 
+  If FORMAT is omitted, the [rename] format value from the config file is used,
+  defaulting to "%z - (%y) %b/%d-%n %t".
+
   """
   options = parse_options(locals())
+  options.update(load_config())
+  if format is None:
+    format = options['rename_format']
   src_root = os.path.realpath(dir)
   if not os.path.exists(src_root):
     raise Exception(f'Directory "{dir}" not found. Aborting.')
-  files = list_files(src_root)
+  files = list_files(src_root, options['audio_extensions'])
   if not files:
     raise Exception(f'Directory "{dir}" has no audio files. Aborting.')
 
@@ -154,7 +185,7 @@ def rename(
     for filename in filenames:
       src_filepath = os.path.join(dirpath, filename)
       _, ext = os.path.splitext(src_filepath)
-      if ext[1:] in AUDIO_EXTENSIONS:
+      if ext[1:] in options['audio_extensions']:
         audio = mutagen.File(src_filepath, easy=True)
         dst_path, _ = rename_path(src_root, audio, format, options)
         rename_file(src_filepath, dst_path, audio, format, options)
@@ -258,50 +289,74 @@ def apply_metadata(release, files, options):
 
     This can get tricky because many combinations of tracks + subtracks exist in the database.
     """
-    def reduce_track(tracks, track_with_index):
-      index, track = track_with_index
-      if track['type_'] == 'track':
-        if options['dots_as_subtracks'] and '.' in track['position']:
-          num = int(track['position'].split('.')[0])
-          sub = int(track['position'].split('.')[1])
-          if sub == 1:
-            # Create a dummy track and add all subtracks to it.
-            # Reset the track number of the subtracks to renumber them in the output.
-            trk = track.copy()
-            trk['type_'] = 'track'
+    def sub_track(track):
+      """ Copy the track with its position cleared so it gets renumbered in the output. """
+      return dict(track, position='')
+
+    def flatten_tracks(tracks):
+      """ Return the actual tracks, recursively expanding nested sub_tracks. """
+      flattened = []
+      for track in tracks:
+        if track['type_'] == 'track':
+          flattened.append(track)
+        elif 'sub_tracks' in track:
+          flattened.extend(flatten_tracks(track['sub_tracks']))
+      return flattened
+
+    def dot_position(track):
+      """ Return the (number, subnumber) of a dot-numbered position such as 9.1, or None. """
+      match = re.match(r"^(\d+)\.(\d+)", str(track.get('position', '')).strip())
+      return (int(match.group(1)), int(match.group(2))) if match else None
+
+    def get_dot_tracks(tracks):
+      """ Group tracks based only on dot-numbered positions such as 9.1, 9.2, etc. """
+      grouped = []
+      i = 0
+      while i < len(tracks):
+        position = dot_position(tracks[i])
+        if not position:
+          grouped.append(tracks[i])
+          i += 1
+          continue
+        num, sub = position
+        group = []
+        while i < len(tracks) and (next_position := dot_position(tracks[i])) and next_position[0] == num:
+          group.append(tracks[i])
+          i += 1
+        if sub == 1 or not grouped:
+          # Create a dummy track and add all subtracks to it.
+          if options['join_subtracks']:
+            trk = group[0].copy()
             trk['position'] = str(num)
             trk['title'] = ''
-            trk['sub_tracks'] = [t.copy() for t in tracklist[index:] if t['position'].split('.')[0] == str(num)]
-            for t in trk['sub_tracks']:
-              t['position'] = ''
-            if options['skip_subtracks']:
-              tracks.append(trk)
-            else:
-              tracks = tracks + get_tracks(trk['sub_tracks'])
-        else:
-          tracks.append(track)
-      elif 'sub_tracks' in track:
-        # Special case: These subtracks might belong to the previous track if the numbering matches.
-        skip_regular_case = False
-        if options['dots_as_subtracks'] and 'position' in track['sub_tracks'][0] and '.' in track['sub_tracks'][0]['position']:
-          num = int(track['sub_tracks'][0]['position'].split('.')[0])
-          sub = int(track['sub_tracks'][0]['position'].split('.')[1])
-          if sub > 1 and len(tracks):
-            skip_regular_case = True
-            for t in track['sub_tracks']:
-              t['position'] = ''
-            if options['skip_subtracks']:
-              tracks[-1]['sub_tracks'] += track['sub_tracks']
-            else:
-              tracks = tracks + get_tracks(track['sub_tracks'])
-
-        if not skip_regular_case:
-          if options['skip_subtracks']:
-            tracks.append(track)
+            trk['sub_tracks'] = [sub_track(t) for t in group]
+            grouped.append(trk)
           else:
-            tracks = tracks + get_tracks(track['sub_tracks'])
-      return tracks
-    return reduce(reduce_track, enumerate(tracklist), [])
+            grouped.extend(sub_track(t) for t in group)
+        elif options['join_subtracks']:
+          # These subtracks belong to the previous track if the numbering matches.
+          grouped[-1].setdefault('sub_tracks', []).extend(sub_track(t) for t in group)
+        else:
+          grouped.extend(sub_track(t) for t in group)
+      return grouped
+
+    def get_structure_tracks(tracks):
+      """ Deduce tracks from the Discogs sub_tracks structure. """
+      def reduce_track(result, track_with_index):
+        track = track_with_index[1]
+        if track['type_'] == 'track':
+          result.append(track)
+        elif 'sub_tracks' in track:
+          if options['join_subtracks']:
+            result.append(track)
+          else:
+            result.extend(get_structure_tracks(track['sub_tracks']))
+        return result
+      return reduce(reduce_track, enumerate(tracks), [])
+
+    if options['detect_dots']:
+      return get_dot_tracks(flatten_tracks(tracklist))
+    return get_structure_tracks(tracklist)
 
   tracks = get_tracks(release['tracklist'])
   if len(files) != len(tracks):
@@ -411,28 +466,56 @@ def rename_file(src_file, dst_path, audio, format, options):
 
   return dst_file
 
-def list_files(dir):
+def list_files(dir, extensions=None):
+  if extensions is None:
+    extensions = CONFIG_DEFAULTS['audio_extensions']
   return sorted(reduce(lambda xs, ys: xs + ys, [
-    glob.glob(os.path.join(glob.escape(dir), '**', f"*.{ext}"), recursive=True) for ext in AUDIO_EXTENSIONS
-  ]))
+    glob.glob(os.path.join(glob.escape(dir), '**', f"*.{ext}"), recursive=True) for ext in extensions
+  ], []))
 
 def parse_options(options):
   for skip in SKIP_KEYS:
     options['skip_' + skip.lower()] = False
+  for option in ['skip', 'only']:
+    if option in options and options[option] is not None:
+      if isinstance(options[option], str):
+        options[option] = [options[option]]
+      for key in options[option]:
+        if key.lower() == 'subtracks':
+          raise Exception(
+            "'subtracks' is no longer a SKIP/ONLY value. "
+            "Use --subtracks=joined or --subtracks=split instead."
+          )
+        if key.lower() not in SKIP_KEYS:
+          raise Exception(
+            f"'{key}' is not a valid {option.upper()} value. "
+            f"Valid values: {', '.join(SKIP_KEYS)}."
+          )
   if 'skip' in options and options['skip'] is not None:
-    if isinstance(options['skip'], str):
-      options['skip'] = [options['skip']]
     for skip in options['skip']:
       options['skip_' + skip.lower()] = True
   if 'only' in options and options['only'] is not None:
     for skip in SKIP_KEYS:
       options['skip_' + skip.lower()] = True
-    if isinstance(options['only'], str):
-      options['only'] = [options['only']]
     for skip in options['only']:
       options['skip_' + skip.lower()] = False
-  if not 'dots_as_subtracks' in options:
-    options['dots_as_subtracks'] = True
+  options.setdefault('subtracks', 'split')
+  options.setdefault('subtrack_detection', 'sub_tracks')
+  if options['subtracks'] not in SUBTRACKS_VALUES:
+    raise Exception(
+      f"Invalid SUBTRACKS value '{options['subtracks']}'. "
+      f"Valid values: {', '.join(SUBTRACKS_VALUES)}."
+    )
+  if options['subtrack_detection'] not in SUBTRACK_DETECTION_VALUES:
+    raise Exception(
+      f"Invalid SUBTRACK_DETECTION value '{options['subtrack_detection']}'. "
+      f"Valid values: {', '.join(SUBTRACK_DETECTION_VALUES)}."
+    )
+  options['join_subtracks'] = options['subtracks'] == 'joined'
+  options['detect_dots'] = options['subtrack_detection'] == 'dots'
+  for key, value in CONFIG_DEFAULTS.items():
+    if key not in options:
+      options[key] = list(value) if isinstance(value, list) else value
   return options
 
 def apply_metadata_track(release, track, audio, n, options):
@@ -443,15 +526,15 @@ def apply_metadata_track(release, track, audio, n, options):
     elif 'name' in artist and artist['name']:
       name = artist['name']
     if name:
-      name = re.sub(r"^Various$", VARIOUS_ARTISTS, name, flags=re.IGNORECASE)
+      name = re.sub(r"^Various$", lambda _: options['various_artists'], name, flags=re.IGNORECASE)
       name = re.sub(r"\s+\(\d+\)$", '', name)
     return name
 
   if not options['skip_title']:
     title = track['title']
     # TODO! Merge other subtrack metadata.
-    if options['skip_subtracks'] and 'sub_tracks' in track:
-      title += (': ' if title else '') + TITLE_SEPARATOR.join([subtrack['title'] for subtrack in track['sub_tracks'] if subtrack['type_'] == 'track'])
+    if options['join_subtracks'] and 'sub_tracks' in track:
+      title += (options['subtrack_title_prefix'] if title else '') + options['title_separator'].join([subtrack['title'] for subtrack in track['sub_tracks'] if subtrack['type_'] == 'track'])
     if title:
       audio['title'] = title
 
@@ -462,14 +545,14 @@ def apply_metadata_track(release, track, audio, n, options):
     if not artists:
       artists += [artist_name(artist) for artist in release['artists']]
     if artists:
-      audio['artist'] = NON_TITLE_SEPARATOR.join(artists)
+      audio['artist'] = options['non_title_separator'].join(artists)
 
   if not options['skip_albumartist']:
     artists = []
     if 'artists' in release:
       artists += [artist_name(artist) for artist in release['artists']]
     if artists:
-      audio['albumartist'] = NON_TITLE_SEPARATOR.join(artists)
+      audio['albumartist'] = options['non_title_separator'].join(artists)
 
   if not options['skip_genre']:
     genres = []
@@ -478,16 +561,16 @@ def apply_metadata_track(release, track, audio, n, options):
     if 'styles' in release:
       genres += [genre for genre in release['styles']]
     if genres:
-      audio['genre'] = NON_TITLE_SEPARATOR.join(genres)
+      audio['genre'] = options['non_title_separator'].join(genres)
 
   if not options['skip_album']:
     if 'title' in release:
       audio['album'] = release['title']
 
   if not options['skip_composer'] and 'extraartists' in track:
-    composers = [artist_name(composer) for composer in track['extraartists'] if re.fullmatch(COMPOSER_TAGS, composer['role'], re.IGNORECASE)]
+    composers = [artist_name(composer) for composer in track['extraartists'] if any(re.fullmatch(pattern, composer['role'], re.IGNORECASE) for pattern in options['composer_tags'])]
     if composers:
-      audio['composer'] = NON_TITLE_SEPARATOR.join(composers)
+      audio['composer'] = options['non_title_separator'].join(composers)
 
   if not options['skip_position']:
     positions = track['position'].split('-')
@@ -501,10 +584,22 @@ def apply_metadata_track(release, track, audio, n, options):
   return audio
 
 def cli():
-  fire.Fire({
-    'version': version,
-    'tag': tag,
-    'copy': copy,
-    'rename': rename,
-    'release': release
-  })
+  try:
+    fire.Fire({
+      'version': version,
+      'tag': tag,
+      'copy': copy,
+      'rename': rename,
+      'release': release,
+      'config': {
+        'path': config_path,
+        'show': config_show,
+        'init': config_init,
+      },
+    })
+  except KeyboardInterrupt:
+    print('Interrupted.', file=sys.stderr)
+    sys.exit(130)
+  except Exception as e:
+    print(f'Error: {str(e) or type(e).__name__}', file=sys.stderr)
+    sys.exit(1)

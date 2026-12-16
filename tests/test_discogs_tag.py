@@ -7,10 +7,22 @@ from discogs_tag.cli import (
   rename_component,
   rename_path,
   rename_file,
+  rename,
   get_release,
+  cli,
+  config_path as config_path_command,
+  config_show,
+  config_init,
 )
+from discogs_tag.config import DEFAULTS, load_config, format_config, render_config_template
+try:
+  import tomllib
+except ModuleNotFoundError:
+  import tomli as tomllib
 import pytest
 import json
+import shutil
+import sys
 import urllib.error
 
 def test_list_files():
@@ -199,7 +211,7 @@ def test_skip_only_options():
       'role': 'Composed By',
       'name': 'Composer 2'
     }]
-  }, { 'title': 'Some other title' }, 2, parse_options({ 'only': ['title'] }))
+  }, { 'title': 'Some other title' }, 2, parse_options({ 'only': ['title'], 'subtracks': 'joined' }))
   assert audio['title'] == 'Title: Sub track 1 / Sub track 2'
   assert 'tracknumber' not in audio
 
@@ -237,7 +249,7 @@ def test_subtracks(mocker, capsys):
       'role': 'Composed By',
       'name': 'Composer 2'
     }]
-  }, { 'title': 'Some other title' }, 2, parse_options({ 'skip': ['subtracks'] }))
+  }, { 'title': 'Some other title' }, 2, parse_options({ 'subtracks': 'joined' }))
   assert audio['title'] == 'Title: Sub track 1 / Sub track 2'
   assert audio['tracknumber'] == '2'
 
@@ -245,16 +257,16 @@ def test_subtracks(mocker, capsys):
   mutagen_file_mock.return_value = {}
   with open('tests/17717578.json') as release:
     data = json.load(release)
-    apply_metadata(data, range(12), parse_options({ 'dry': True, 'dots_as_subtracks': True, 'skip': ['subtracks'] }))
+    apply_metadata(data, range(12), parse_options({ 'dry': True, 'subtrack_detection': 'dots', 'subtracks': 'joined' }))
     captured = capsys.readouterr()
     assert "'title': 'De Repente, Califórnia / Adivinha O Quê? / Um Certo Alguém / O Último Romântico / Como Uma Onda (Zen Surfismo)', 'tracknumber': '9'" in captured.out
-    apply_metadata(data, range(16), parse_options({ 'dry': True, 'dots_as_subtracks': True, 'skip': None }))
+    apply_metadata(data, range(16), parse_options({ 'dry': True, 'subtrack_detection': 'dots' }))
     captured = capsys.readouterr()
     assert "'title': 'Adivinha O Quê?', 'tracknumber': '10'" in captured.out
 
   with open('tests/32990205.json') as release:
     data = json.load(release)
-    apply_metadata(data, range(12), parse_options({ 'dry': True, 'dots_as_subtracks': True, 'skip': ['subtracks'] }))
+    apply_metadata(data, range(12), parse_options({ 'dry': True, 'subtrack_detection': 'dots', 'subtracks': 'joined' }))
     captured = capsys.readouterr()
     assert "'title': 'Pisa Na Fulô / Extra / O Cheiro Da Carolina', 'tracknumber': '5'" in captured.out
 
@@ -264,11 +276,65 @@ def test_subtracks(mocker, capsys):
     captured = capsys.readouterr()
     assert "Expecting 18 files but found 17. Ignoring." in captured.err
 
+    # Structure detection joins each index group into a single track.
+    apply_metadata(data, range(5), parse_options({ 'dry': True, 'subtracks': 'joined' }))
+    captured = capsys.readouterr()
+    assert "Expecting" not in captured.err
+
+    # Dot detection ignores the sub_tracks structure, so hyphen-numbered subtracks are not joined.
+    apply_metadata(data, range(18), parse_options({ 'dry': True, 'subtrack_detection': 'dots', 'subtracks': 'joined' }))
+    captured = capsys.readouterr()
+    assert "Expecting" not in captured.err
+    assert "Premier Mîzân: Basît = First Mîzân: Basît" not in captured.out
+    assert "Bughya, Taba' Hijâz Al-msharqî, Tûshiya 1& 2 / Tûshiya Chanté = Sung Tûshiya" not in captured.out
+
   with open('tests/8582788.json') as release:
     data = json.load(release)
     with pytest.raises(Exception) as error:
-      apply_metadata(data, [], parse_options({ 'dry': False, 'skip': 'subtracks' }))
+      apply_metadata(data, [], parse_options({ 'dry': False, 'subtracks': 'joined' }))
     assert "Expecting 14 files" in str(error.value)
+
+    with pytest.raises(Exception) as error:
+      apply_metadata(data, [], parse_options({ 'dry': False, 'subtrack_detection': 'dots', 'subtracks': 'joined' }))
+    assert "Expecting 14 files" in str(error.value)
+
+def test_subtrack_options():
+  options = parse_options({})
+  assert options['subtracks'] == 'split'
+  assert options['subtrack_detection'] == 'sub_tracks'
+  assert not options['join_subtracks']
+  assert not options['detect_dots']
+
+  options = parse_options({ 'subtracks': 'joined', 'subtrack_detection': 'dots' })
+  assert options['join_subtracks']
+  assert options['detect_dots']
+
+  with pytest.raises(Exception, match='--subtracks'):
+    parse_options({ 'skip': ['subtracks'] })
+  with pytest.raises(Exception, match='--subtracks'):
+    parse_options({ 'only': ['subtracks'] })
+  with pytest.raises(Exception, match='not a valid SKIP'):
+    parse_options({ 'skip': ['bogus'] })
+  with pytest.raises(Exception, match='Invalid SUBTRACKS'):
+    parse_options({ 'subtracks': 'both' })
+  with pytest.raises(Exception, match='Invalid SUBTRACK_DETECTION'):
+    parse_options({ 'subtrack_detection': 'hyphens' })
+
+def test_cli_hides_traceback(mocker, capsys):
+  mocker.patch('fire.Fire', side_effect=Exception('boom'))
+  with pytest.raises(SystemExit) as error:
+    cli()
+  assert error.value.code == 1
+  captured = capsys.readouterr()
+  assert 'Error: boom' in captured.err
+  assert 'Traceback' not in captured.err
+  assert 'Traceback' not in captured.out
+
+def test_cli_preserves_system_exit(mocker):
+  mocker.patch('fire.Fire', side_effect=SystemExit(0))
+  with pytest.raises(SystemExit) as error:
+    cli()
+  assert error.value.code == 0
 
 def test_rename_component():
   assert rename_component({
@@ -445,3 +511,162 @@ def test_get_release_not_found(mocker):
   with pytest.raises(urllib.error.HTTPError) as error:
     get_release('999999999')
   assert error.value.code == 404
+
+def test_config_defaults(tmp_path):
+  config_file = tmp_path / 'config.toml'
+  config_file.write_text('')
+  assert load_config(config_file) == DEFAULTS
+
+def test_config_custom_values(tmp_path):
+  config_file = tmp_path / 'config.toml'
+  config_file.write_text('''
+composer_tags = ["written by", "producer"]
+various_artists = "VA"
+audio_extensions = [".FLAC", " mp3 ", "flac"]
+title_separator = ""
+non_title_separator = ""
+subtrack_title_prefix = " / "
+[rename]
+format = "%a - %t"
+''')
+  config = load_config(config_file)
+  assert config['composer_tags'] == ['written by', 'producer']
+  assert config['various_artists'] == 'VA'
+  assert config['audio_extensions'] == ['flac', 'mp3']
+  assert config['title_separator'] == ''
+  assert config['non_title_separator'] == ''
+  assert config['subtrack_title_prefix'] == ' / '
+  assert config['rename_format'] == '%a - %t'
+
+def test_config_env_override(tmp_path, monkeypatch):
+  config_file = tmp_path / 'custom.toml'
+  config_file.write_text('various_artists = "VA"\n')
+  monkeypatch.setenv('DISCOGS_TAG_CONFIG', str(config_file))
+  assert load_config()['various_artists'] == 'VA'
+
+def test_config_missing_env_file(tmp_path, monkeypatch):
+  monkeypatch.setenv('DISCOGS_TAG_CONFIG', str(tmp_path / 'missing.toml'))
+  with pytest.raises(Exception, match='Config file not found'):
+    load_config()
+
+def test_config_validation(tmp_path):
+  config_file = tmp_path / 'config.toml'
+
+  def load(text):
+    config_file.write_text(text)
+    return load_config(config_file)
+
+  with pytest.raises(Exception, match='unknown key'):
+    load('bogus = 1\n')
+  with pytest.raises(Exception, match='unknown key'):
+    load('[rename]\nbogus = "%t"\n')
+  with pytest.raises(Exception, match='array of non-empty regex strings'):
+    load('composer_tags = "written by"\n')
+  with pytest.raises(Exception, match='invalid regex'):
+    load('composer_tags = ["("]\n')
+  with pytest.raises(Exception, match='non-empty array'):
+    load('audio_extensions = []\n')
+  with pytest.raises(Exception, match='invalid audio extension'):
+    load('audio_extensions = ["*"]\n')
+  with pytest.raises(Exception, match="'title_separator' must be a string"):
+    load('title_separator = 1\n')
+  with pytest.raises(Exception, match="'rename' must be a table"):
+    load('rename = "x"\n')
+  with pytest.raises(Exception, match='non-empty string'):
+    load('[rename]\nformat = ""\n')
+  with pytest.raises(Exception, match='Failed to read config file'):
+    load('not = [valid\n')
+
+def test_config_affects_metadata(tmp_path):
+  config_file = tmp_path / 'config.toml'
+  config_file.write_text('''
+composer_tags = ["producer", "lyricist"]
+various_artists = "VA"
+title_separator = " | "
+non_title_separator = "; "
+subtrack_title_prefix = " :: "
+''')
+  options = parse_options({ 'dry': True, 'subtracks': 'joined' })
+  options.update(load_config(config_file))
+  audio = apply_metadata_track({
+    'year': 2002,
+    'artists': [{ 'name': 'Various' }, { 'name': 'Artist 2' }],
+  }, {
+    'title': 'Title',
+    'position': '',
+    'sub_tracks': [
+      { 'type_': 'track', 'title': 'Sub 1' },
+      { 'type_': 'track', 'title': 'Sub 2' },
+    ],
+    'extraartists': [
+      { 'role': 'Producer', 'name': 'Producer 1' },
+      { 'role': 'Lyricist', 'name': 'Lyricist 1' },
+      { 'role': 'Written By', 'name': 'Not Matched' },
+    ]
+  }, { 'title': 'Old' }, 1, options)
+  assert audio['title'] == 'Title :: Sub 1 | Sub 2'
+  assert audio['artist'] == 'VA; Artist 2'
+  assert audio['albumartist'] == 'VA; Artist 2'
+  assert audio['composer'] == 'Producer 1; Lyricist 1'
+
+def test_list_files_extensions():
+  assert list_files('tests/glob', ['mp3']) == [
+    'tests/glob/01.mp3',
+    'tests/glob/05.mp3',
+    'tests/glob/sub2/01.mp3'
+  ]
+
+def test_rename_format_from_config(tmp_path, monkeypatch, capsys, mocker):
+  mocker.patch('mutagen.File', return_value={})
+  shutil.copy('tests/glob/01.mp3', tmp_path / '01.mp3')
+  config_file = tmp_path / 'config.toml'
+  config_file.write_text('[rename]\nformat = "renamed"\n')
+  monkeypatch.setenv('DISCOGS_TAG_CONFIG', str(config_file))
+
+  rename(dir=str(tmp_path), dry=True)
+  captured = capsys.readouterr()
+  assert 'renamed.mp3' in captured.out
+
+  rename(format='cli-format', dir=str(tmp_path), dry=True)
+  captured = capsys.readouterr()
+  assert 'cli-format.mp3' in captured.out
+
+def test_config_format_and_template(tmp_path):
+  config_file = tmp_path / 'config.toml'
+  config_file.write_text(render_config_template())
+  assert load_config(config_file) == DEFAULTS
+  formatted = format_config(load_config(config_file))
+  assert tomllib.loads(formatted)['rename']['format'] == DEFAULTS['rename_format']
+  roundtrip_file = tmp_path / 'roundtrip.toml'
+  roundtrip_file.write_text(formatted)
+  assert load_config(roundtrip_file) == DEFAULTS
+
+def test_config_command_path(tmp_path, monkeypatch, capsys):
+  target = tmp_path / 'nested' / 'my.toml'
+  monkeypatch.setenv('DISCOGS_TAG_CONFIG', str(target))
+  config_path_command()
+  assert capsys.readouterr().out.strip() == str(target)
+
+def test_config_command_show(tmp_path, monkeypatch, capsys):
+  target = tmp_path / 'config.toml'
+  target.write_text('various_artists = "VA"\n[rename]\nformat = "%a"\n')
+  monkeypatch.setenv('DISCOGS_TAG_CONFIG', str(target))
+  config_show()
+  out = capsys.readouterr().out
+  parsed = tomllib.loads(out)
+  assert parsed['various_artists'] == 'VA'
+  assert parsed['rename']['format'] == '%a'
+  assert parsed['audio_extensions'] == ['flac', 'mp3']
+  assert 'composer_tags' in parsed
+
+def test_config_command_init(tmp_path, monkeypatch, capsys):
+  target = tmp_path / 'deep' / 'config.toml'
+  monkeypatch.setenv('DISCOGS_TAG_CONFIG', str(target))
+  config_init()
+  assert target.exists()
+  assert load_config(target) == DEFAULTS
+  assert str(target) in capsys.readouterr().out
+  with pytest.raises(Exception, match='already exists'):
+    config_init()
+  config_init(force=True)
+  assert load_config(target) == DEFAULTS
