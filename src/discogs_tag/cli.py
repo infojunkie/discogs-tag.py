@@ -518,6 +518,20 @@ def parse_options(options):
       options[key] = list(value) if isinstance(value, list) else value
   return options
 
+def role_matches(role, patterns):
+  """ Check whether a Discogs role matches any pattern, ignoring [qualifiers] and splitting combined roles. """
+  candidates = [role.strip()]
+  cleaned = re.sub(r'\[[^\]]*\]', '', role)
+  for part in cleaned.split(','):
+    part = part.strip()
+    if part and part not in candidates:
+      candidates.append(part)
+  return any(
+    re.fullmatch(pattern, candidate, re.IGNORECASE)
+    for candidate in candidates
+    for pattern in patterns
+  )
+
 def apply_metadata_track(release, track, audio, n, options):
   def artist_name(artist):
     name = ''
@@ -568,7 +582,12 @@ def apply_metadata_track(release, track, audio, n, options):
       audio['album'] = release['title']
 
   if not options['skip_composer'] and 'extraartists' in track:
-    composers = [artist_name(composer) for composer in track['extraartists'] if any(re.fullmatch(pattern, composer['role'], re.IGNORECASE) for pattern in options['composer_tags'])]
+    composers = []
+    for composer in track['extraartists']:
+      if role_matches(composer['role'], options['composer_tags']):
+        name = artist_name(composer)
+        if name and name not in composers:
+          composers.append(name)
     if composers:
       audio['composer'] = options['non_title_separator'].join(composers)
 

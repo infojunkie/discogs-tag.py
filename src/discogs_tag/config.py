@@ -15,7 +15,7 @@ APP_NAME = 'discogs-tag'
 CONFIG_FILENAME = 'config.toml'
 
 DEFAULTS = {
-  'composer_tags': [r'(written|composed)[- ]by'],
+  'composer_tags': [r'(lyrics|written|composed|music)[- ]by'],
   'various_artists': 'Various Artists',
   'audio_extensions': ['flac', 'mp3'],
   'title_separator': ' / ',

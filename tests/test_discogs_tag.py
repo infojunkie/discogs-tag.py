@@ -670,3 +670,35 @@ def test_config_command_init(tmp_path, monkeypatch, capsys):
     config_init()
   config_init(force=True)
   assert load_config(target) == DEFAULTS
+
+def test_composer_roles_normalized_and_split():
+  audio = apply_metadata_track({
+    'year': 2000,
+    'artists': [],
+  }, {
+    'title': 'Title',
+    'position': '1',
+    'extraartists': [
+      { 'role': 'Lyrics By [Samba de Uma Nota Só]', 'name': 'Newton Mendonça' },
+      { 'role': 'Music By, Lyrics By', 'name': 'Antonio Carlos Jobim' },
+      { 'role': 'Music By', 'name': 'Tom' },
+      { 'role': 'Lyrics By [Reprise]', 'name': 'Tom' },
+      { 'role': 'Written-By [Vocals]', 'name': 'Writer' },
+      { 'role': 'Unwritten By', 'name': 'Not Matched' },
+      { 'role': 'Guitar', 'name': 'Guitarist' },
+    ]
+  }, {}, 1, parse_options({ 'dry': True, 'only': ['composer'] }))
+  assert audio['composer'] == 'Newton Mendonça, Antonio Carlos Jobim, Tom, Writer'
+
+  audio = apply_metadata_track({
+    'year': 2000,
+    'artists': [],
+  }, {
+    'title': 'Title',
+    'position': '1',
+    'extraartists': [
+      { 'role': 'Written-By [Vocals]', 'name': 'Writer' },
+      { 'role': 'Lyrics By [Wave]', 'name': 'Lyricist' },
+    ]
+  }, {}, 1, parse_options({ 'dry': True, 'only': ['composer'], 'composer_tags': [r'Written-By \[Vocals\]'] }))
+  assert audio['composer'] == 'Writer'

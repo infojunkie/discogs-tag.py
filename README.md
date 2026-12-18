@@ -31,7 +31,7 @@ to print the effective configuration.
 The built-in defaults are:
 
 ```toml
-composer_tags = ["(written|composed)[- ]by"]
+composer_tags = ["(lyrics|written|composed|music)[- ]by"]
 various_artists = "Various Artists"
 audio_extensions = ["flac", "mp3"]
 title_separator = " / "
