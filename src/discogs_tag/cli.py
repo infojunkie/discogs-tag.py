@@ -82,7 +82,7 @@ def tag(
   dry=False,
   skip=None,
   only=None,
-  subtracks='split',
+  subtracks='joined',
   subtrack_detection='sub_tracks'
 ):
   """ Tag the audio files with the given Discogs release.
@@ -96,8 +96,8 @@ def tag(
       artist, composer, title, position, date, album, genre, albumartist
 
   The SUBTRACKS flag controls how subtracks are handled:
-      split (default): Each subtrack is a separate track.
-      joined: Subtrack titles are appended to their parent track.
+      joined (default): Subtrack titles and extra artist credits are merged into their parent track.
+      split: Each subtrack is a separate track.
 
   The SUBTRACK_DETECTION flag controls how subtracks are detected:
       sub_tracks (default): Detect subtracks only from the Discogs sub_tracks structure.
@@ -499,7 +499,7 @@ def parse_options(options):
       options['skip_' + skip.lower()] = True
     for skip in options['only']:
       options['skip_' + skip.lower()] = False
-  options.setdefault('subtracks', 'split')
+  options.setdefault('subtracks', 'joined')
   options.setdefault('subtrack_detection', 'sub_tracks')
   if options['subtracks'] not in SUBTRACKS_VALUES:
     raise Exception(
@@ -581,9 +581,14 @@ def apply_metadata_track(release, track, audio, n, options):
     if 'title' in release:
       audio['album'] = release['title']
 
-  if not options['skip_composer'] and 'extraartists' in track:
+  if not options['skip_composer']:
+    extraartists = list(track.get('extraartists', []))
+    if options['join_subtracks'] and 'sub_tracks' in track:
+      for subtrack in track['sub_tracks']:
+        if subtrack.get('type_') == 'track':
+          extraartists += subtrack.get('extraartists', [])
     composers = []
-    for composer in track['extraartists']:
+    for composer in extraartists:
       if role_matches(composer['role'], options['composer_tags']):
         name = artist_name(composer)
         if name and name not in composers:

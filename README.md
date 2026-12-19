@@ -97,8 +97,8 @@ DESCRIPTION
         artist, composer, title, position, date, album, genre, albumartist
 
     The SUBTRACKS flag controls how subtracks are handled:
-        split (default): Each subtrack is a separate track.
-        joined: Subtrack titles are appended to their parent track.
+        joined (default): Subtrack titles and extra artist credits are merged into their parent track.
+        split: Each subtrack is a separate track.
 
     The SUBTRACK_DETECTION flag controls how subtracks are detected:
         sub_tracks (default): Detect subtracks only from the Discogs sub_tracks structure.
@@ -119,7 +119,7 @@ FLAGS
         Type: Optional[]
         Default: None
     --subtracks=SUBTRACKS
-        Default: 'split'
+        Default: 'joined'
     --subtrack-detection=SUBTRACK_DETECTION
         Default: 'sub_tracks'
 ```

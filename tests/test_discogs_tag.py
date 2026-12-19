@@ -260,7 +260,7 @@ def test_subtracks(mocker, capsys):
     apply_metadata(data, range(12), parse_options({ 'dry': True, 'subtrack_detection': 'dots', 'subtracks': 'joined' }))
     captured = capsys.readouterr()
     assert "'title': 'De Repente, Califórnia / Adivinha O Quê? / Um Certo Alguém / O Último Romântico / Como Uma Onda (Zen Surfismo)', 'tracknumber': '9'" in captured.out
-    apply_metadata(data, range(16), parse_options({ 'dry': True, 'subtrack_detection': 'dots' }))
+    apply_metadata(data, range(16), parse_options({ 'dry': True, 'subtrack_detection': 'dots', 'subtracks': 'split' }))
     captured = capsys.readouterr()
     assert "'title': 'Adivinha O Quê?', 'tracknumber': '10'" in captured.out
 
@@ -272,7 +272,7 @@ def test_subtracks(mocker, capsys):
 
   with open('tests/21343819.json') as release:
     data = json.load(release)
-    apply_metadata(data, range(17), parse_options({ 'dry': True, 'skip': None }))
+    apply_metadata(data, range(17), parse_options({ 'dry': True, 'skip': None, 'subtracks': 'split' }))
     captured = capsys.readouterr()
     assert "Expecting 18 files but found 17. Ignoring." in captured.err
 
@@ -300,9 +300,9 @@ def test_subtracks(mocker, capsys):
 
 def test_subtrack_options():
   options = parse_options({})
-  assert options['subtracks'] == 'split'
+  assert options['subtracks'] == 'joined'
   assert options['subtrack_detection'] == 'sub_tracks'
-  assert not options['join_subtracks']
+  assert options['join_subtracks']
   assert not options['detect_dots']
 
   options = parse_options({ 'subtracks': 'joined', 'subtrack_detection': 'dots' })
@@ -702,3 +702,35 @@ def test_composer_roles_normalized_and_split():
     ]
   }, {}, 1, parse_options({ 'dry': True, 'only': ['composer'], 'composer_tags': [r'Written-By \[Vocals\]'] }))
   assert audio['composer'] == 'Writer'
+
+def test_joined_subtrack_extraartists():
+  release = { 'year': 2000, 'artists': [{ 'name': 'Artist' }] }
+  track = {
+    'title': 'Pot-Pourri',
+    'position': '',
+    'extraartists': [{ 'role': 'Producer', 'name': 'Producer' }],
+    'sub_tracks': [
+      {
+        'type_': 'track', 'position': '8.1', 'title': 'Berimbau',
+        'extraartists': [
+          { 'role': 'Written-By', 'name': 'Baden Powell' },
+          { 'role': 'Written-By', 'name': 'Vinicius De Moraes' },
+        ],
+      },
+      {
+        'type_': 'track', 'position': '8.2', 'title': 'Consolação',
+        'extraartists': [
+          { 'role': 'Written-By', 'name': 'Vinicius De Moraes' },
+          { 'role': 'Written-By', 'name': 'Baden Powell' },
+        ],
+      },
+      {
+        'type_': 'data', 'title': 'Not a track',
+        'extraartists': [{ 'role': 'Written-By', 'name': 'Ignored' }],
+      },
+    ],
+  }
+  audio = apply_metadata_track(release, track, {}, 8, parse_options({ 'dry': True, 'only': ['composer'], 'subtracks': 'joined' }))
+  assert audio['composer'] == 'Baden Powell, Vinicius De Moraes'
+  audio = apply_metadata_track(release, track, {}, 8, parse_options({ 'dry': True, 'only': ['composer'], 'subtracks': 'split' }))
+  assert 'composer' not in audio
